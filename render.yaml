@@ -7,6 +7,8 @@ services:
     startCommand: python bot.py
     healthCheckPath: /healthz
     envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
       - key: TOKEN
         sync: false
       - key: ADMIN_ID
@@ -21,10 +23,12 @@ services:
         sync: false
       - key: SUPABASE_KEY
         sync: false
-      - key: PYTHON_VERSION
-        value: 3.11.9
+      - key: CHART_API_KEY
+        sync: false
+      - key: BACKUP_PASSPHRASE
+        sync: false
       - key: RENDER_EXTERNAL_URL
         fromService:
           type: web
-          name: obeida-bot
+          name: Obeidahamdan-Trading
           property: host
