@@ -31,10 +31,10 @@ import requests
 from PIL import Image, ImageDraw, ImageFont
 
 from config import (
-    ANALYSIS_MODELS, API_KEY, API_URL, BACKUP_DIR, CATEGORIES, CHART_API_KEY if False else None,
+    ANALYSIS_MODELS, API_KEY, API_URL, BACKUP_DIR, CATEGORIES,
     DB_NAME, FRAME_RANK, MTF_SETS, MODEL_CHAT, PROMPT_VERSION, SCHEMA_MAIN, SCHEMA_SUB,
     SUB_DB, SUBSCRIPTION_TYPES, TRADE_TIMES, TV_INTERVALS, TRADINGVIEW_SYMBOLS,
-    VERSION, build_header, now_iso, translate_symbol, utc_day,
+    VERSION, START_TIME, build_header, now_iso, translate_symbol, utc_day,
 )
 from database import (
     Admins, Broadcasts, Cache, ChannelSettings, Contests, ContestEntries,
