@@ -2825,6 +2825,11 @@ def main():
     application = build_application()
     threading.Thread(target=run_flask, daemon=True).start()
     log.info("🚀 Bot + Flask started V%s", VERSION)
+    # ✅ إصلاح Python 3.12+ : إنشاء event loop قبل run_polling
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        asyncio.set_event_loop(asyncio.new_event_loop())
     application.run_polling(drop_pending_updates=True)
 
 
