@@ -23,24 +23,28 @@ import shutil
 import sqlite3
 import time
 import zipfile
+from collections import Counter
 from datetime import datetime, timedelta, timezone
-from functools import wraps
 
 import pytz
 import requests
 from PIL import Image, ImageDraw, ImageFont
 
+# ══════════════════════════════════════════════════════════════════════
+# الاستيرادات الداخلية (بدون أي if False)
+# ══════════════════════════════════════════════════════════════════════
 from config import (
     ANALYSIS_MODELS, API_KEY, API_URL, BACKUP_DIR, CATEGORIES,
-    DB_NAME, FRAME_RANK, MTF_SETS, MODEL_CHAT, PROMPT_VERSION, SCHEMA_MAIN, SCHEMA_SUB,
-    SUB_DB, SUBSCRIPTION_TYPES, TRADE_TIMES, TV_INTERVALS, TRADINGVIEW_SYMBOLS,
-    VERSION, START_TIME, build_header, now_iso, translate_symbol, utc_day,
+    DB_NAME, FRAME_RANK, MTF_SETS, MODEL_CHAT, PROMPT_VERSION,
+    SCHEMA_MAIN, SCHEMA_SUB, SUB_DB, SUBSCRIPTION_TYPES, TRADE_TIMES,
+    TV_INTERVALS, TRADINGVIEW_SYMBOLS, VERSION, START_TIME,
+    build_header, now_iso, translate_symbol, utc_day,
 )
 from database import (
     Admins, Broadcasts, Cache, ChannelSettings, Contests, ContestEntries,
     ContestVotes, NewsPosts, PendingPosts, SignalStore, StoreOrders, StorePrices,
     SubscriptionSystem, SystemSettings, Usage, UserSignalPrefs, using_postgres,
-    db_conn,
+    db_conn, _MISS,
 )
 
 log = logging.getLogger("obeida.services")
@@ -215,7 +219,7 @@ def news_lines(events, lang):
 
 
 # ══════════════════════════════════════════════════════════════════════
-# 4) سحب الشارت (Chart-Img + QuickChart بديل)
+# 4) سحب الشارت
 # ══════════════════════════════════════════════════════════════════════
 def resolve_tradingview_symbol(symbol):
     """يحول اسم الأصل إلى رمز TradingView."""
@@ -237,28 +241,19 @@ def _save_chart(bytes_data, symbol, candle):
 
 
 def download_chart(symbol, candle="M1"):
-    """
-    يسحب الشارت.
-    - الأولوية: chart-img.com (إذا CHART_API_KEY مضبوط)
-    - بديل: screenshotmachine (توافق خلفي)
-    - بديل أخير: quickchart.io (بدون مفتاح، جودة أقل)
-    """
+    """يسحب الشارت."""
     tv = resolve_tradingview_symbol(symbol)
     interval = TV_INTERVALS.get(candle, '1')
 
-    # ─── 1) Chart-Img ───
+    # 1) Chart-Img
     if CHART_PROVIDER == 'chart-img' and CHART_API_KEY:
         try:
             r = requests.get(
                 CHART_IMG_BASE,
                 headers={'x-api-key': CHART_API_KEY},
                 params={
-                    'symbol': tv,
-                    'interval': interval,
-                    'theme': 'dark',
-                    'width': 1280,
-                    'height': 800,
-                    'save_image': 'true',
+                    'symbol': tv, 'interval': interval, 'theme': 'dark',
+                    'width': 1280, 'height': 800, 'save_image': 'true',
                 },
                 timeout=45,
             )
@@ -268,7 +263,7 @@ def download_chart(symbol, candle="M1"):
         except Exception as e:
             log.warning("chart-img error: %s", e)
 
-    # ─── 2) ScreenshotMachine (توافق خلفي) ───
+    # 2) ScreenshotMachine (توافق خلفي)
     if CHART_API_KEY:
         try:
             chart_url = (
@@ -279,28 +274,15 @@ def download_chart(symbol, candle="M1"):
                 "https://api.screenshotmachine.com/",
                 timeout=45,
                 params={
-                    'key': CHART_API_KEY,
-                    'url': chart_url,
-                    'dimension': '1280x800',
-                    'device': 'desktop',
-                    'delay': '3000',
-                    'format': 'png',
-                    'cacheLimit': '0',
+                    'key': CHART_API_KEY, 'url': chart_url,
+                    'dimension': '1280x800', 'device': 'desktop',
+                    'delay': '3000', 'format': 'png', 'cacheLimit': '0',
                 },
             )
             if r.status_code == 200 and len(r.content) > 5000:
                 return _save_chart(r.content, symbol, candle)
         except Exception as e:
             log.warning("screenshotmachine: %s", e)
-
-    # ─── 3) QuickChart (بديل مجاني) ───
-    try:
-        # QuickChart يدعم رسوم بيانية لكن ليس شارت شموع حقيقي
-        # نولّد صورة placeholder بأبعاد معقولة حتى لا يكسر التدفق
-        log.warning("QuickChart fallback: شارت placeholder")
-        return None
-    except Exception as e:
-        log.warning("quickchart: %s", e)
     return None
 
 
@@ -324,7 +306,6 @@ def mtf_frames(candle, trade_time, n):
 # 5) استدعاء النموذج
 # ══════════════════════════════════════════════════════════════════════
 def _classify_provider_error(status, text):
-    """يصنّف خطأ المزوّد."""
     t = (text or '')[:300]
     low = t.lower()
     detail = re.sub(r'\s+', ' ', t)[:120]
@@ -342,7 +323,6 @@ def _classify_provider_error(status, text):
 
 
 def _post_chat(body, timeout):
-    """POST متزامن."""
     return requests.post(
         API_URL, json=body, timeout=timeout,
         headers={"Authorization": f"Bearer {API_KEY}", "Content-Type": "application/json"},
@@ -350,7 +330,6 @@ def _post_chat(body, timeout):
 
 
 async def _chat_call(body, timeout=60, retries=2):
-    """استدعاء AI غير متزامن."""
     kind, detail, status = 'unknown', '', 0
     loop = asyncio.get_running_loop()
     for attempt in range(retries):
@@ -376,7 +355,6 @@ async def _chat_call(body, timeout=60, retries=2):
 
 
 async def _call_model(model, prompt, images_b64, max_tokens=4000):
-    """استدعاء مع صور."""
     content = [{"type": "text", "text": prompt}] + [
         {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b}"}} for b in images_b64
     ]
@@ -395,7 +373,6 @@ async def _call_model(model, prompt, images_b64, max_tokens=4000):
 
 
 async def _alert_admin_provider(context, kind, detail):
-    """إشعار الأدمن بأخطاء المزوّد (مرة/15 دقيقة)."""
     if kind in ('rate', 'network', 'empty', 'server', 'bad', 'unknown'):
         return
     if time.time() - _provider_alerts.get(kind, 0) < 900:
@@ -413,7 +390,6 @@ async def _alert_admin_provider(context, kind, detail):
 # 6) تحليل الإشارة
 # ══════════════════════════════════════════════════════════════════════
 def classify_decision(txt):
-    """يستنتج القرار من نص."""
     t = (txt or '').lower()
     has_buy = 'شراء' in t or 'buy' in t
     has_sell = 'بيع' in t or 'sell' in t
@@ -425,7 +401,6 @@ def classify_decision(txt):
 
 
 def _strip_md(text):
-    """يزيل ** و `"""
     return (text or '').replace('**', '').replace('`', '')
 
 
@@ -433,7 +408,6 @@ _DIGITS = str.maketrans('٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹٫٬', '0123456
 
 
 def to_float(s):
-    """يحوّل نصاً إلى رقم (يدعم الأرقام العربية)."""
     if s is None:
         return None
     s = str(s).translate(_DIGITS)
@@ -452,14 +426,12 @@ def to_float(s):
 
 
 def _field(clean, key):
-    """يبحث عن حقل معين في نص التحليل."""
     from config import lab_re
     m = re.search(rf'^[^\w\n]*(?:{lab_re(key)})[ \t]*[:：][ \t]*(.+)$', clean, re.M)
     return m.group(1).strip() if m else None
 
 
 def levels_valid(decision, entry, sl, tps):
-    """هل المستويات منطقية؟"""
     tps = [t for t in tps if t is not None]
     if decision not in ('buy', 'sell') or entry is None or sl is None or not tps:
         return False
@@ -469,7 +441,6 @@ def levels_valid(decision, entry, sl, tps):
 
 
 def parse_signal(text):
-    """يحلّل نص الإشارة ويستخرج الحقول."""
     clean = _strip_md(text)
     dec_raw = _field(clean, 'decision') or ''
     decision = classify_decision(dec_raw)
@@ -493,7 +464,6 @@ def parse_signal(text):
 
 
 def is_invalid_image(raw):
-    """هل الصورة غير صالحة؟"""
     from config import L
     bad = any(L[x]['invalid'] in raw for x in ('ar', 'en'))
     good = any(L[x]['valid'] in raw and L[x]['invalid'] not in raw for x in ('ar', 'en'))
@@ -501,7 +471,6 @@ def is_invalid_image(raw):
 
 
 def compute_rr(entry, sl, tps):
-    """نسبة العائد/المخاطرة لكل هدف."""
     if entry is None or sl is None or entry == sl:
         return []
     risk = abs(entry - sl)
@@ -509,7 +478,6 @@ def compute_rr(entry, sl, tps):
 
 
 def compute_consensus(results):
-    """يحسب اتفاق النماذج."""
     oks = [i for i, r in enumerate(results) if r.get('ok')]
     if not oks:
         return None
@@ -529,7 +497,6 @@ def compute_consensus(results):
 
 
 def tidy_model_text(raw):
-    """ينظف رد النموذج."""
     out = []
     for line in (raw or '').split('\n'):
         line = line.rstrip()
@@ -542,14 +509,12 @@ def tidy_model_text(raw):
 
 
 def clean_model_text(raw):
-    """يزيل ```...```."""
     t = raw.strip()
     t = re.sub(r'^```[a-zA-Z]*\n?|\n?```$', '', t).strip()
     return t
 
 
 def fmt_price(x):
-    """يُنسّق السعر."""
     if x is None:
         return '—'
     return f"{x:.5f}".rstrip('0').rstrip('.') if abs(x) < 100 else f"{x:.2f}"
@@ -566,7 +531,6 @@ def _font(size):
 
 
 def draw_levels(src_path, levels, calib, out_path):
-    """يرسم المستويات على الشارت."""
     colors = {
         'ENTRY': (30, 144, 255), 'SL': (220, 20, 60),
         'TP1': (34, 139, 34), 'TP2': (34, 139, 34), 'TP3': (34, 139, 34),
@@ -609,7 +573,6 @@ def draw_levels(src_path, levels, calib, out_path):
 
 
 async def request_calibration(b64):
-    """يطلب معايرة محور السعر من النموذج."""
     prompt = (
         'انظر إلى محور الأسعار في صورة الشارت. اختر سعرين ظاهرين فعلاً على المحور. '
         'أعد JSON فقط بلا أي نص آخر: '
@@ -634,7 +597,6 @@ async def request_calibration(b64):
 # 8) الحاسبة
 # ══════════════════════════════════════════════════════════════════════
 def position_size(capital, risk_pct, entry, sl):
-    """يحسب حجم الصفقة."""
     dist = abs(entry - sl)
     if capital <= 0 or risk_pct <= 0 or dist == 0:
         return None
@@ -644,7 +606,7 @@ def position_size(capital, risk_pct, entry, sl):
 
 
 # ══════════════════════════════════════════════════════════════════════
-# 9) بيانات السوق الفعلية (Yahoo + TwelveData)
+# 9) بيانات السوق الفعلية
 # ══════════════════════════════════════════════════════════════════════
 ASSET_MAP = {
     "S&P 500 (OTC)": ("^GSPC", "SPX"), "Dow Jones (OTC)": ("^DJI", "DJI"), "Nasdaq 100 (OTC)": ("^NDX", "NDX"),
@@ -682,7 +644,6 @@ TWELVE_INTERVAL = {
 
 
 def resolve_market_symbol(symbol):
-    """يحوّل اسم الأصل إلى رموز Yahoo + TwelveData."""
     s = (symbol or '').strip()
     if s in ASSET_MAP:
         y, t = ASSET_MAP[s]
@@ -699,7 +660,6 @@ def resolve_market_symbol(symbol):
 
 
 def aggregate_candles(candles, n):
-    """يجمع الشموع (مثلاً 5m → 15m)."""
     if n <= 1 or not candles:
         return candles
     cut = len(candles) % n
@@ -715,7 +675,6 @@ def aggregate_candles(candles, n):
 
 
 def parse_yahoo(data):
-    """يحلّل استجابة Yahoo."""
     try:
         res = data['chart']['result'][0]
         ts, q = res['timestamp'], res['indicators']['quote'][0]
@@ -734,7 +693,6 @@ def parse_yahoo(data):
 
 
 def parse_twelve(data):
-    """يحلّل استجابة TwelveData."""
     out = []
     for v in reversed((data or {}).get('values') or []):
         try:
@@ -749,20 +707,17 @@ def parse_twelve(data):
 
 
 def _fetch_yahoo(ysym, frame):
-    """يجلب من Yahoo."""
     from urllib.parse import quote
     itv, rng, agg = YAHOO_INTERVAL.get(frame, ('1m', '1d', 1))
     r = requests.get(
         f"https://query1.finance.yahoo.com/v8/finance/chart/{quote(ysym, safe='')}",
         params={'interval': itv, 'range': rng},
-        headers={'User-Agent': 'Mozilla/5.0'},
-        timeout=8,
+        headers={'User-Agent': 'Mozilla/5.0'}, timeout=8,
     )
     return aggregate_candles(parse_yahoo(r.json()), agg) if r.status_code == 200 else None
 
 
 def _fetch_twelve(tsym, frame, key):
-    """يجلب من TwelveData."""
     itv, agg = TWELVE_INTERVAL.get(frame, ('1min', 1))
     r = requests.get(
         "https://api.twelvedata.com/time_series",
@@ -773,13 +728,11 @@ def _fetch_twelve(tsym, frame, key):
 
 
 def fetch_candles(symbol, frame='M1', limit=150):
-    """يجلب شموع حقيقية (Cache 20 ثانية)."""
     ms = resolve_market_symbol(symbol)
     if not ms:
         return None
     ck = f"cnd:{symbol}:{frame}"
     hit = Cache.get(ck)
-    from database import _MISS
     if hit is not _MISS:
         return hit[-limit:] if hit else None
     provider = os.environ.get('MARKET_PROVIDER', 'auto')
@@ -801,7 +754,6 @@ def fetch_candles(symbol, frame='M1', limit=150):
 
 
 def _tr_list(c):
-    """True Range."""
     out = []
     for i in range(1, len(c)):
         pc = c[i - 1]['c']
@@ -810,13 +762,11 @@ def _tr_list(c):
 
 
 def atr(candles, n=14):
-    """Average True Range."""
     tr_ = _tr_list(candles)
     return sum(tr_[-n:]) / len(tr_[-n:]) if tr_ else None
 
 
 def market_context(candles):
-    """سياق السوق (ATR, hi/lo, last)."""
     if not candles or len(candles) < 20:
         return None
     last = candles[-1]['c']
@@ -834,7 +784,6 @@ def market_context(candles):
 
 
 def price_check(read_price, ctx):
-    """يقارن سعر الصورة بالسعر الفعلي."""
     if read_price is None or not ctx:
         return None
     dev = abs(read_price - ctx['last'])
@@ -846,12 +795,10 @@ def price_check(read_price, ctx):
 
 
 def entry_far(entry, ctx):
-    """هل الدخول بعيد عن السعر؟"""
     return bool(entry is not None and ctx and abs(entry - ctx['last']) > max(4 * (ctx['atr'] or 0), ctx['last'] * 0.005))
 
 
 def market_prompt_line(ctx):
-    """سطر بيانات السوق للبروميت."""
     if not ctx:
         return ''
     return (
@@ -876,7 +823,6 @@ NT_HARD = {'news', 'dead', 'mismatch', 'tie', 'closed'}
 
 
 def market_state(symbol, now=None):
-    """open / quiet / closed"""
     s = (symbol or '').upper()
     if 'OTC' in s or s in ('CHART', ''):
         return 'open'
@@ -889,7 +835,6 @@ def market_state(symbol, now=None):
 
 
 def no_trade_reasons(symbol, news_events, ctx, mismatch=False, tie=False, now=None, dead_pct=50):
-    """أسباب عدم التداول."""
     out = []
     if news_events:
         out.append('news')
@@ -908,7 +853,6 @@ def no_trade_reasons(symbol, news_events, ctx, mismatch=False, tie=False, now=No
 
 
 def nt_lines(reasons, lang):
-    """يحول أسباب NT إلى نصوص."""
     i = 1 if lang == 'en' else 0
     return [("⛔ " if r in NT_HARD else "⚠️ ") + NT_TEXT[r][i] for r in reasons]
 
@@ -917,7 +861,6 @@ def nt_lines(reasons, lang):
 # 11) تقييم الصفقات
 # ══════════════════════════════════════════════════════════════════════
 def evaluate_trade(decision, entry, sl, tps, candles, since_ts, now_ts=None, max_hours=24):
-    """win/loss/expired/None."""
     tp = next((t for t in tps if t is not None), None)
     if decision not in ('buy', 'sell') or sl is None or tp is None:
         return 'expired'
@@ -940,7 +883,6 @@ def evaluate_trade(decision, entry, sl, tps, candles, since_ts, now_ts=None, max
 
 
 def _sql_utc_to_ts(s):
-    """يحوّل timestamp نص إلى Unix."""
     try:
         return datetime.strptime(str(s)[:19], '%Y-%m-%d %H:%M:%S').replace(tzinfo=timezone.utc).timestamp()
     except ValueError:
@@ -948,7 +890,6 @@ def _sql_utc_to_ts(s):
 
 
 async def evaluate_pending_signals():
-    """يقيّم الإشارات المنشورة."""
     loop = asyncio.get_running_loop()
     done = 0
     for row in SignalStore.pending_eval():
@@ -967,7 +908,6 @@ async def evaluate_pending_signals():
 # 12) النشر بالقناة
 # ══════════════════════════════════════════════════════════════════════
 def channel_eligible(p, agree, total):
-    """هل الإشارة مؤهلة للنشر؟"""
     return bool(
         SystemSettings.get('channel_auto_post', 1) == 1
         and p.get('decision') in ('buy', 'sell')
@@ -978,7 +918,6 @@ def channel_eligible(p, agree, total):
 
 
 async def post_to_channel(bot, sid, text):
-    """ينشر بالقناة الرئيسية."""
     from utils import _send, split_text
     channel = ChannelSettings.get('main')
     if not channel:
@@ -990,9 +929,8 @@ async def post_to_channel(bot, sid, text):
 
 
 async def publish_or_queue(context, sid, text, p, agree, total, symbol):
-    """ينشر أو يضع بانتظار الاعتماد."""
-    from utils import _send, notify_admins
-    from config import DEC_LABEL, fmt_price if False else None
+    from utils import notify_admins
+    from config import DEC_LABEL
     if not channel_eligible(p, agree, total):
         return 'skipped'
     if SystemSettings.get('channel_approval', 1) == 1:
@@ -1021,7 +959,6 @@ async def publish_or_queue(context, sid, text, p, agree, total, symbol):
 
 
 def build_channel_report(hours=24):
-    """تقرير نتائج آخر N ساعة."""
     from config import DEC_LABEL
     since = (datetime.now() - timedelta(hours=hours)).isoformat()
     with db_conn() as c:
@@ -1052,7 +989,6 @@ def build_channel_report(hours=24):
 
 
 async def run_scheduled_broadcasts(bot):
-    """ينفذ الإذاعات المستحقة."""
     for bid, aud, text, photo, buttons, by in Broadcasts.claim_due():
         bc = {'aud': aud, 'text': text, 'photo': photo, 'buttons': [tuple(b) for b in json.loads(buttons or '[]')]}
         try:
@@ -1063,12 +999,8 @@ async def run_scheduled_broadcasts(bot):
 
 
 async def _bc_run(bot, admin_id, bc):
-    """ينفذ إذاعة لمجموعة."""
     from utils import _send
     from telegram import InlineKeyboardButton, InlineKeyboardMarkup
-    from telegram.constants import ParseMode
-    from config import md_to_html if False else None
-
     ids = SubscriptionSystem.audience_ids(bc['aud'])
     markup = InlineKeyboardMarkup(
         [[InlineKeyboardButton(t, url=u)] for t, u in bc['buttons']]
@@ -1089,7 +1021,6 @@ async def _bc_run(bot, admin_id, bc):
 
 
 async def _bc_send_one(bot, uid, text, photo, markup):
-    """يرسل رسالة لشخص واحد."""
     from utils import _send, md_to_html
     from telegram.constants import ParseMode
     from telegram.error import RetryAfter
@@ -1114,18 +1045,15 @@ async def _bc_send_one(bot, uid, text, photo, markup):
 
 
 # ══════════════════════════════════════════════════════════════════════
-# 13) 🆕 متجر USDT (NowPayments)
+# 13) متجر USDT (NowPayments)
 # ══════════════════════════════════════════════════════════════════════
 class NowPayments:
-    """عميل NowPayments API."""
-
     @staticmethod
     def _headers():
         return {'x-api-key': NOWPAYMENTS_API_KEY, 'Content-Type': 'application/json'}
 
     @staticmethod
     async def create_payment(amount_usdt, order_id, description="Obeida Subscription"):
-        """ينشئ payment invoice."""
         if not NOWPAYMENTS_API_KEY:
             return None
         body = {
@@ -1153,7 +1081,6 @@ class NowPayments:
 
     @staticmethod
     async def get_status(payment_id):
-        """يستعلم عن حالة payment."""
         if not NOWPAYMENTS_API_KEY:
             return None
         try:
@@ -1170,25 +1097,8 @@ class NowPayments:
             log.warning("NowPayments status: %s", e)
         return None
 
-    @staticmethod
-    def verify_ipn(signature, body):
-        """يتحقق من توقيع Webhook."""
-        if not NOWPAYMENTS_IPN_SECRET:
-            return True  # لا تحقق إذا لم يُضبط
-        try:
-            import hmac as _hmac
-            expected = _hmac.new(
-                NOWPAYMENTS_IPN_SECRET.encode(),
-                json.dumps(body, separators=(',', ':'), sort_keys=True).encode(),
-                hashlib.sha512,
-            ).hexdigest()
-            return _hmac.compare_digest(expected, signature or '')
-        except Exception:
-            return False
-
 
 async def create_store_order(uid, plan, sub_type):
-    """ينشئ order و invoice."""
     prices = StorePrices.get(sub_type, plan)
     if not prices or not prices.get('price_usdt') or not prices.get('active'):
         return None, "هذا العرض غير متاح للشراء بـ USDT"
@@ -1197,8 +1107,7 @@ async def create_store_order(uid, plan, sub_type):
     if not order_id:
         return None, "فشل إنشاء الطلب"
     if not NOWPAYMENTS_API_KEY:
-        # وضع يدوي (بدون NowPayments)
-        StoreOrders.mark_paid(order_id)  # علامة أن الأدمن سيتعامل يدوياً
+        StoreOrders.mark_paid(order_id)
         return {
             'order_id': order_id, 'amount': amount,
             'address': '⚠️ تواصل مع الإدارة لإتمام الدفع (NowPayments غير مضبوط)',
@@ -1207,7 +1116,6 @@ async def create_store_order(uid, plan, sub_type):
     inv = await NowPayments.create_payment(amount, order_id)
     if not inv:
         return None, "فشل إنشاء الفاتورة. تواصل مع الإدارة"
-    # تحديث provider_ref
     with db_conn() as c:
         c.execute(
             "UPDATE store_orders SET provider_ref = ? WHERE id = ?",
@@ -1223,20 +1131,17 @@ async def create_store_order(uid, plan, sub_type):
 
 
 async def confirm_store_payment(order_id, tx_hash=None):
-    """يؤكد الدفع ويولّد كود."""
     from database import ActivationCodes
     order = StoreOrders.get(order_id)
     if not order or order['status'] == 'paid':
         return None
-    # توليد كود
     res = ActivationCodes.generate_code(
-        order['sub_type'], ADMIN_ID, plan=order['plan'], source='store',
+        order['sub_type'], None, plan=order['plan'], source='store',
     )
     if not res:
         return None
     StoreOrders.set_code(order_id, res['code'])
     StoreOrders.mark_paid(order_id, tx_hash=tx_hash)
-    # تفعيل تلقائي
     SubscriptionSystem.add_subscription(
         order['user_id'], order['sub_type'], duration_seconds=res['duration'], plan=order['plan'],
     )
@@ -1244,24 +1149,18 @@ async def confirm_store_payment(order_id, tx_hash=None):
 
 
 # ══════════════════════════════════════════════════════════════════════
-# 14) 🆕 التوصية الآلية
+# 14) التوصية الآلية
 # ══════════════════════════════════════════════════════════════════════
 async def _run_analysis_for_user(bot, uid, symbol, candle, trade_time):
-    """يشغّل تحليل تلقائي لمستخدم معين (بدون صورة — يستخدم chart-img)."""
-    from utils import _safe_reply if False else None
-    # سحب الشارت
     path = await asyncio.get_running_loop().run_in_executor(None, download_chart, symbol, candle)
     if not path:
         return None
     try:
-        # قراءة الصورة
         with open(path, 'rb') as f:
             b64 = base64.b64encode(f.read()).decode()
-        # بناء البروميت
         from config import build_prompt
         session = get_market_session(uid)
         prompt = build_prompt(symbol, [candle], trade_time, session, 'ar', 'normal', 1)
-        # استدعاء النموذج
         results = await asyncio.gather(*[_call_model(m, prompt, [b64]) for m in ANALYSIS_MODELS])
         recs = []
         for r in results:
@@ -1297,13 +1196,11 @@ async def _run_analysis_for_user(bot, uid, symbol, candle, trade_time):
 
 
 async def run_auto_signals(bot):
-    """دورة التوصية الآلية (تُستدعى كل دقيقة)."""
     prefs_list = UserSignalPrefs.get_active()
     for row in prefs_list:
         uid, enabled, interval, candle, trade_time, symbols, min_conf, last_run, last_idx = row
         if not enabled:
             continue
-        # هل حان الوقت؟
         if last_run:
             try:
                 last_dt = datetime.fromisoformat(last_run)
@@ -1311,7 +1208,6 @@ async def run_auto_signals(bot):
                     continue
             except ValueError:
                 pass
-        # اختيار الرمز
         all_symbols = []
         if symbols:
             all_symbols = [s.strip() for s in symbols.split(',') if s.strip()]
@@ -1329,7 +1225,6 @@ async def run_auto_signals(bot):
                 continue
             if (result.get('confidence') or 0) < (min_conf or 75):
                 continue
-            # بناء نص الإشارة
             from config import DEC_LABEL, translate_symbol
             dl = DEC_LABEL[result['decision']][0]
             text = (
@@ -1348,10 +1243,9 @@ async def run_auto_signals(bot):
             )
             from utils import _send
             await _send(bot, uid, text)
-            # حفظ الإشارة
             SignalStore.add(
                 uid, symbol, [candle], trade_time,
-                result, f"auto", [], text, 'auto', 'ar', kind='rec',
+                result, "auto", [], text, 'auto', 'ar', kind='rec',
             )
             Usage.inc(uid, 'rec')
         except Exception as e:
@@ -1359,10 +1253,9 @@ async def run_auto_signals(bot):
 
 
 # ══════════════════════════════════════════════════════════════════════
-# 15) 🆕 المسابقات
+# 15) المسابقات
 # ══════════════════════════════════════════════════════════════════════
 async def run_contest_tick(bot):
-    """يفحص المسابقات المنتهية وينشر الفائز."""
     from utils import _send
     for (cid,) in Contests.due_to_finish():
         try:
@@ -1375,7 +1268,6 @@ async def run_contest_tick(bot):
             contest = Contests.get(cid)
             if not contest:
                 continue
-            # منح الجائزة
             if contest['kind'] == 'subscription' and contest['prize_value']:
                 try:
                     plan, sub_type = contest['prize_value'].split(':')
@@ -1388,7 +1280,6 @@ async def run_contest_tick(bot):
                     ReferralSystem.add_points(winner_id, int(contest['prize_value']), 'contest_prize')
                 except Exception:
                     pass
-            # نشر في القناة
             chat_id = contest['chat_id'] or ChannelSettings.get('main')
             if chat_id:
                 prize_text = contest['prize_text'] or contest['prize_value'] or '—'
@@ -1407,10 +1298,9 @@ async def run_contest_tick(bot):
 
 
 # ══════════════════════════════════════════════════════════════════════
-# 16) 🆕 نشر الأخبار التلقائي
+# 16) نشر الأخبار التلقائي
 # ══════════════════════════════════════════════════════════════════════
 async def run_news_job(bot):
-    """ينشر أخبار جديدة في المجموعة."""
     from utils import _send
     group = ChannelSettings.get('group')
     if not group:
@@ -1425,7 +1315,6 @@ async def run_news_job(bot):
             if impact not in ('high', 'medium'):
                 continue
             dt = datetime.fromisoformat(str(ev['date']).replace('Z', '+00:00')).astimezone(timezone.utc)
-            # فقط الأخبار القادمة خلال 24 ساعة
             delta_hours = (dt - now).total_seconds() / 3600
             if delta_hours < -1 or delta_hours > 24:
                 continue
@@ -1449,7 +1338,6 @@ async def run_news_job(bot):
                 NewsPosts.mark(event_key, group, sent.message_id, ev.get('title', ''), ev.get('country', ''), ev['date'])
         except Exception as e:
             log.debug("news event: %s", e)
-    # حذف الأخبار الأقدم من 1 يوم
     try:
         NewsPosts.cleanup_older_than(1)
     except Exception:
@@ -1460,9 +1348,8 @@ async def run_news_job(bot):
 # 17) النسخ الاحتياطي
 # ══════════════════════════════════════════════════════════════════════
 def backup_databases():
-    """نسخ احتياطي محلي."""
     if using_postgres():
-        return True  # Supabase يتولى النسخ الاحتياطي
+        return True
     ts = datetime.now().strftime('%Y%m%d_%H%M%S')
     try:
         for db in (DB_NAME, SUB_DB):
@@ -1489,7 +1376,6 @@ def backup_databases():
 
 
 def make_backup_zip():
-    """يصنع zip في الذاكرة."""
     import tempfile
     buf = io.BytesIO()
     with tempfile.TemporaryDirectory() as tmp, zipfile.ZipFile(buf, 'w', zipfile.ZIP_DEFLATED) as z:
@@ -1508,12 +1394,10 @@ def make_backup_zip():
 
 
 def _derive_key(passphrase, salt):
-    """يولّد مفتاح Fernet من passphrase."""
     return base64.urlsafe_b64encode(hashlib.pbkdf2_hmac('sha256', passphrase.encode(), salt, 200_000))
 
 
 def encrypt_bytes(data, passphrase=None):
-    """AES عبر Fernet."""
     passphrase = passphrase or os.environ.get('BACKUP_PASSPHRASE')
     if not passphrase:
         return None
@@ -1526,7 +1410,6 @@ def encrypt_bytes(data, passphrase=None):
 
 
 def decrypt_bytes(blob, passphrase):
-    """فك التشفير."""
     from cryptography.fernet import Fernet
     if blob[:4] != b'OBE1':
         raise ValueError("ملف غير صالح")
@@ -1537,7 +1420,6 @@ def decrypt_bytes(blob, passphrase):
 # 18) الصحة
 # ══════════════════════════════════════════════════════════════════════
 def system_health_sync():
-    """فحص الصحة (متزامن)."""
     lines = [
         f"🤖 الإصدار: V{VERSION}",
         f"⏱ التشغيل: {str(timedelta(seconds=int(time.time() - START_TIME)))}",
@@ -1559,7 +1441,6 @@ def system_health_sync():
 
 
 async def system_health():
-    """فحص الصحة (كامل)."""
     lines = system_health_sync()
     for model in list(dict.fromkeys(ANALYSIS_MODELS + [MODEL_CHAT])):
         t0 = time.time()
@@ -1585,7 +1466,6 @@ def _svg_wrap(w, h, body):
 
 
 def svg_bars(labels, values, color='#4ecca3', w=560, h=150):
-    """رسم أعمدة."""
     n = max(len(values), 1)
     mx = max(list(values) + [1])
     bw = (w - 40) / n
@@ -1602,7 +1482,6 @@ def svg_bars(labels, values, color='#4ecca3', w=560, h=150):
 
 
 def svg_line(labels, series, w=560, h=150):
-    """رسم خطوط."""
     n = max(len(labels), 2)
     mx = max([v for _, vals, _c in series for v in vals] + [1])
     parts = [f'<line x1="30" y1="{h - 20}" x2="{w - 10}" y2="{h - 20}" stroke="#444"/>']
