@@ -30,5 +30,5 @@ services:
       - key: RENDER_EXTERNAL_URL
         fromService:
           type: web
-          name: Obeidahamdan-Trading
+          name: obeida-bot
           property: host
